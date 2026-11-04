@@ -691,6 +691,24 @@ class TestDecisionTable:
         reasons = {e.reason for e in h.events if isinstance(e, NoSwitchEvent)}
         assert reasons == {"active-usage-pending"}
 
+    def test_blind_landing_that_stays_unreadable_holds_over_the_line(
+        self, harness
+    ):
+        # Both others OAuth and never readable (a usage endpoint under 429):
+        # failing back onto the 95% account, then blind onto the other one
+        # every cooldown, walked 1->2->1->3->1 without end.
+        for _ in range(20):
+            harness.tick_with_usage({"1": _usage(95), "2": None, "3": None})
+            harness.clock.advance(61.0)
+        assert harness.active_number() == 2
+        switches = [e for e in harness.events if isinstance(e, SwitchEvent)]
+        assert [(s.trigger, s.target_usage_unknown) for s in switches] == [
+            ("proactive", True)
+        ]
+        # Back under its line, the account we left is a landing again.
+        harness.tick_with_usage({"1": _usage(10), "2": None, "3": None})
+        assert harness.active_number() == 1
+
     def test_tie_resolves_to_earliest_slot(self, harness):
         outcome = harness.tick_with_usage({
             "1": _usage(95), "2": _usage(30), "3": _usage(30),
@@ -4222,6 +4240,26 @@ class TestHorizonAxisDoesNotFlap:
         assert len(set(seen)) == 1, (
             f"cross-axis oscillation: active trace {seen} — each leg passes "
             "the guard belonging to the OTHER leg's axis"
+        )
+
+    def test_a_straddle_with_an_unreadable_third_settles(self, harness):
+        """The straddle above plus a third account that never reads. With 1
+        barred, the over-the-line fallback takes 3 blind; failing over off 3
+        back onto 1 (still over its line) re-armed the walk, 1->2->3->1 every
+        few cooldowns, because the bar remembers only the last account left."""
+        r_far = self._days_out(harness, 109)
+        r_near = self._days_out(harness, 3.5)
+        seen = []
+        for _ in range(12):
+            harness.tick_with_usage({
+                "1": _usage(92, r_far),
+                "2": _usage(97, r_near),
+            })
+            seen.append(harness.active_number())
+            harness.clock.advance(301.0)
+        moves = [n for i, n in enumerate(seen) if i == 0 or n != seen[i - 1]]
+        assert len(moves) == len(set(moves)), (
+            f"returned to an account it left: active trace {seen}"
         )
 
     def test_the_spent_fallback_needs_a_meaningfully_sooner_reset(self, pair):

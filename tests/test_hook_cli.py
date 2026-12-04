@@ -12,6 +12,7 @@ import io
 import json
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -123,26 +124,32 @@ class TestRateLimitHook(PolicyStoreBase):
         s._write_json(s.sequence_file, data)
 
     @staticmethod
-    def _refused(tmp_path: Path, resets_at: float) -> None:
-        transcript = tmp_path / "session.jsonl"
-        transcript.write_text("\n".join(json.dumps(r) for r in [
-            {"type": "user", "message": {"role": "user", "content": "go"}},
-            {
-                "type": "assistant", "error": "rate_limit", "isApiErrorMessage": True,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "quotaLimits": {
-                    "status": "rejected", "rateLimitType": "five_hour", "resetsAt": resets_at,
-                },
+    def _refusal(resets_at: float) -> dict:
+        return {
+            "type": "assistant", "error": "rate_limit", "isApiErrorMessage": True,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "quotaLimits": {
+                "status": "rejected", "rateLimitType": "five_hour", "resetsAt": resets_at,
             },
-        ]) + "\n")
-        stdin = io.StringIO(json.dumps({
-            "hook_event_name": "StopFailure", "error": "rate_limit",
-            "transcript_path": str(transcript),
-        }))
+        }
+
+    @staticmethod
+    def _hook(**payload) -> None:
+        stdin = io.StringIO(json.dumps(
+            {"hook_event_name": "StopFailure", "error": "rate_limit", **payload}
+        ))
         with patch.object(sys, "stdin", stdin), \
              patch("os.geteuid", return_value=1000, create=True), \
              patch.object(sys, "argv", ["cswap", "hook", "stop-failure"]):
             cli.main()
+
+    def _refused(self, tmp_path: Path, resets_at: float) -> None:
+        transcript = tmp_path / "session.jsonl"
+        transcript.write_text("\n".join(json.dumps(r) for r in [
+            {"type": "user", "message": {"role": "user", "content": "go"}},
+            self._refusal(resets_at),
+        ]) + "\n")
+        self._hook(transcript_path=str(transcript))
 
     def test_refused_account_is_recorded_full_and_switched_off(self, fleet, tmp_path):
         resets_at = float(int(time.time() + 2 * HOUR))
@@ -170,3 +177,28 @@ class TestRateLimitHook(PolicyStoreBase):
 
         after = statusline_usage.cache_path(TOKEN_1).read_bytes()
         assert (after != before) is marked
+
+    def test_workflow_agent_refusal_is_read_from_its_own_transcript(self, fleet, tmp_path):
+        resets_at = float(int(time.time() + 2 * HOUR))
+        self._reading(TOKEN_1, 76, resets_at)
+        self._reading(TOKEN_2, 10, resets_at + HOUR)
+        self._switched_ago(fleet, 30)
+        main = tmp_path / "session.jsonl"
+        main.write_text(json.dumps({"type": "assistant", "message": {"content": []}}) + "\n")
+        agent = tmp_path / "session" / "subagents" / "workflows" / "wf_1" / "agent-a1b2.jsonl"
+        agent.parent.mkdir(parents=True)
+        agent.write_text(json.dumps({"type": "user", "message": {"content": "go"}}) + "\n")
+
+        def flush_refusal() -> None:
+            with agent.open("a") as f:
+                f.write(json.dumps(self._refusal(resets_at)) + "\n")
+
+        # Claude Code flushes the agent's refusal after its hook has started.
+        timer = threading.Timer(0.5, flush_refusal)
+        timer.start()
+        self._hook(transcript_path=str(main), agent_id="a1b2")
+        timer.join()
+
+        body = json.loads(statusline_usage.cache_path(TOKEN_1).read_text())
+        assert body["five_hour"] == {"used_percentage": 100, "resets_at": resets_at}
+        assert fleet.current_account_number() == "2"

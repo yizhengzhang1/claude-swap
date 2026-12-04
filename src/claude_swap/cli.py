@@ -7,10 +7,12 @@ import contextlib
 import json
 import math
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -796,19 +798,16 @@ _RATE_LIMIT_ERROR = "rate_limit"
 # Account-wide windows; a per-model or overage refusal leaves the account usable.
 _RATE_LIMIT_WINDOWS = frozenset({"five_hour", "seven_day"})
 _TRANSCRIPT_TAIL_BYTES = 1 << 18
+# A subagent's transcript is flushed after its StopFailure hook has started
+# (Claude Code 2.1.332), so its refusal is polled for this long.
+_TRANSCRIPT_WAIT_S = 10.0
+_TRANSCRIPT_POLL_S = 0.2
+_AGENT_ID = re.compile(r"[A-Za-z0-9_-]+")
 
 
-def _rate_limit_refusal(transcript_path: object) -> tuple[str, float, float] | None:
-    """``(window, resets_at, failed_at)`` of the refusal that ended the turn.
-
-    The StopFailure payload only says ``rate_limit``. The turn's error message
-    in the session transcript, already written when the hook runs, carries
-    ``quotaLimits: {status, rateLimitType, resetsAt}`` (Claude Code 2.1.325).
-    """
-    if not isinstance(transcript_path, str) or not transcript_path:
-        return None
+def _last_assistant_record(path: Path) -> dict | None:
     try:
-        with open(transcript_path, "rb") as f:
+        with open(path, "rb") as f:
             f.seek(max(0, os.fstat(f.fileno()).st_size - _TRANSCRIPT_TAIL_BYTES))
             lines = f.read().decode("utf-8", "replace").splitlines()
     except OSError:
@@ -818,26 +817,62 @@ def _rate_limit_refusal(transcript_path: object) -> tuple[str, float, float] | N
             record = json.loads(line)
         except ValueError:
             continue
-        if not isinstance(record, dict) or record.get("type") != "assistant":
-            continue
-        limits = record.get("quotaLimits")
-        if record.get("error") != _RATE_LIMIT_ERROR or not isinstance(limits, dict):
-            return None
-        resets_at = limits.get("resetsAt")
-        try:
-            failed_at = datetime.fromisoformat(record["timestamp"]).timestamp()
-        except (KeyError, TypeError, ValueError):
-            return None
-        if (
-            limits.get("status") != "rejected"
-            or limits.get("rateLimitType") not in _RATE_LIMIT_WINDOWS
-            or isinstance(resets_at, bool)
-            or not isinstance(resets_at, (int, float))
-            or not math.isfinite(resets_at)
-        ):
-            return None
-        return limits["rateLimitType"], float(resets_at), failed_at
+        if isinstance(record, dict) and record.get("type") == "assistant":
+            return record
     return None
+
+
+def _agent_transcript(main: Path, agent_id: str) -> Path | None:
+    """``<session>/subagents/[workflows/<run>/]agent-<id>.jsonl``."""
+    return next(main.with_suffix("").joinpath("subagents").rglob(f"agent-{agent_id}.jsonl"), None)
+
+
+def _refusal_window(record: dict) -> tuple[str, float, float] | None:
+    limits = record.get("quotaLimits")
+    if not isinstance(limits, dict):
+        return None
+    resets_at = limits.get("resetsAt")
+    try:
+        failed_at = datetime.fromisoformat(record["timestamp"]).timestamp()
+    except (KeyError, TypeError, ValueError):
+        return None
+    if (
+        limits.get("status") != "rejected"
+        or limits.get("rateLimitType") not in _RATE_LIMIT_WINDOWS
+        or isinstance(resets_at, bool)
+        or not isinstance(resets_at, (int, float))
+        or not math.isfinite(resets_at)
+    ):
+        return None
+    return limits["rateLimitType"], float(resets_at), failed_at
+
+
+def _rate_limit_refusal(payload: dict) -> tuple[str, float, float] | None:
+    """``(window, resets_at, failed_at)`` of the refusal that ended the turn.
+
+    The StopFailure payload only says ``rate_limit``. The turn's error message
+    in its transcript carries ``quotaLimits: {status, rateLimitType, resetsAt}``
+    (Claude Code 2.1.325). ``transcript_path`` always names the main session's
+    transcript; a subagent's failure (Agent tool or Workflow agent) adds
+    ``agent_id``, and only that agent's own transcript holds its refusal.
+    """
+    main = payload.get("transcript_path")
+    agent_id = payload.get("agent_id")
+    if not isinstance(main, str) or not main:
+        return None
+    if agent_id is not None and not (
+        isinstance(agent_id, str) and _AGENT_ID.fullmatch(agent_id)
+    ):
+        return None
+    deadline = time.monotonic() + _TRANSCRIPT_WAIT_S
+    while True:
+        path = Path(main) if agent_id is None else _agent_transcript(Path(main), agent_id)
+        record = None if path is None else _last_assistant_record(path)
+        if record is not None and record.get("error") == _RATE_LIMIT_ERROR:
+            return _refusal_window(record)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_TRANSCRIPT_POLL_S)
 
 
 def _default_login_blocked() -> bool:
@@ -879,8 +914,9 @@ def _hook_command(argv: list[str]) -> None:
     refused it, that window's statusline reading is set to 100% until the
     reset (``switcher.mark_limit_reached``) and one `cswap auto --once` tick
     decides the switch: a session with no statusline never records the usage
-    that filled the window. Any other error, or a session on a profile cswap
-    does not manage, is a silent no-op.
+    that filled the window. A refusal inside a subagent or Workflow agent counts
+    the same; it is read from that agent's transcript. Any other error, or a
+    session on a profile cswap does not manage, is a silent no-op.
 
     A `cswap run` profile names its slot exactly. The default profile only
     names whatever login is live when the hook runs, which a concurrent
@@ -937,7 +973,7 @@ Register in Claude Code settings.json:
         else:
             account_num = switcher.current_account_number()
         if kind == _RATE_LIMIT_ERROR:
-            refusal = _rate_limit_refusal(payload.get("transcript_path"))
+            refusal = _rate_limit_refusal(payload)
             if refusal is not None and switcher.mark_limit_reached(
                 *refusal, session_slot=account_num, session_may_lag=not profile
             ):
